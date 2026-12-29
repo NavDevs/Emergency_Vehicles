@@ -293,20 +293,29 @@ export default function SimulatePage() {
                         ? 'Already at destination'
                         : `+${simulationResult.improvement}% faster (${simulationResult.timeSaved}s saved)`}
                     </div>
-                    {liveTelemetry && (
-                      <div className="mt-3">
-                        <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-[#0052FF] rounded-full"
-                            style={{ width: `${Math.round(liveTelemetry.progress * 100)}%` }}
-                          />
-                        </div>
-                        <div className="text-[11px] text-[#64748B] mt-1 font-mono">
-                          Live: t={liveTelemetry.elapsedTime}s • {liveTelemetry.distanceCovered}m /{' '}
-                          {simulationResult.totalDistance}m
-                        </div>
+                    <div className="mt-3">
+                      <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-colors duration-500 ${
+                            liveTelemetry ? 'bg-[#0052FF]' : 'bg-[#22c55e]'
+                          }`}
+                          style={{
+                            width: `${
+                              liveTelemetry
+                                ? Math.round(liveTelemetry.progress * 100)
+                                : simulationResult.reachable
+                                ? 100
+                                : 0
+                            }%`,
+                          }}
+                        />
                       </div>
-                    )}
+                      <div className="text-[11px] text-[#64748B] mt-1 font-mono tabular-nums transition-opacity duration-300">
+                        {liveTelemetry
+                          ? `Live: t=${liveTelemetry.elapsedTime}s • ${liveTelemetry.distanceCovered}m / ${simulationResult.totalDistance}m`
+                          : `Complete: t=${simulationResult.travelTime}s • ${simulationResult.totalDistance}m / ${simulationResult.totalDistance}m`}
+                      </div>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-3">
