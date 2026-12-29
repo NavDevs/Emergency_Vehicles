@@ -25,6 +25,7 @@ import {
   X
 } from 'lucide-react'
 import Logo from '@/components/Logo'
+import { PRE_INSTALLED_LAYOUTS, simulateRoute } from '@/lib/simulation'
 
 // Line Chart Component
 function LineChart({ data, color, labels }: { data: number[], color: string, labels?: string[] }) {
@@ -165,6 +166,20 @@ function saveSimulation(result: SimulationResult) {
 
 function clearAllSimulations() {
   localStorage.removeItem(STORAGE_KEY)
+}
+
+function buildReportUrl(sim: SimulationResult): string {
+  const params = new URLSearchParams({
+    layout: sim.layoutName || 'Grid Network (Original)',
+    start: sim.startPoint || 'I1',
+    end: sim.endPoint || 'I4',
+    weather: sim.weather || 'clear',
+    traffic: sim.traffic || 'moderate',
+    criticality: sim.criticality || 'normal',
+    confidence: String(sim.confidence ?? 98),
+  })
+  if (sim.timestamp) params.set('timestamp', String(sim.timestamp))
+  return `/report?${params.toString()}`
 }
 
 // History Card Component with expandable details
@@ -329,7 +344,7 @@ function HistoryCard({
 
           {/* View Full Report Button */}
           <Link
-            href={`/report?data=${encodeURIComponent(JSON.stringify(simulation))}`}
+            href={buildReportUrl(simulation)}
             className="mt-4 w-full py-2 bg-blue-500 text-white rounded-lg text-sm hover:bg-blue-600 transition flex items-center justify-center gap-2"
           >
             <FileText className="w-4 h-4" />
@@ -347,6 +362,12 @@ export default function ResultsPage() {
   const [expandedSim, setExpandedSim] = useState<string | null>(null)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [exportFormat, setExportFormat] = useState<'json' | 'csv'>('json')
+  const [mounted, setMounted] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
+
+  useEffect(() => {
+    setMounted(true)
+  }, [])
 
   useEffect(() => {
     const stored = getStoredSimulations()
@@ -372,24 +393,16 @@ export default function ResultsPage() {
 
   if (!mounted) return null
 
-  const currentSim = selectedSim || {
-    layoutName: '2×2 Grid Network',
-    startPoint: 'I1',
-    endPoint: 'I4',
-    travelTime: 65,
-    originalTime: 180,
-    improvement: 64,
-    intersectionsCount: 4,
-    preemptions: 4,
-    confidence: 98,
+  const defaultSim = simulateRoute(PRE_INSTALLED_LAYOUTS.grid, 'I1', 'I4', {
     weather: 'clear',
     traffic: 'moderate',
     criticality: 'normal',
-    totalDistance: 800,
-    averageSpeed: '12.3',
-    fuelSaved: 9.2,
-    co2Reduced: 20.7,
-    stopsAvoided: 3
+  })
+
+  const currentSim: SimulationResult = selectedSim || {
+    ...defaultSim,
+    id: 'default',
+    timestamp: Date.now(),
   }
 
   // Generate trend data from history
@@ -731,9 +744,9 @@ export default function ResultsPage() {
                   <span className="text-[#0052FF] font-semibold">{currentSim.travelTime}s</span>
                 </div>
                 <div className="h-4 bg-gray-100 rounded-full overflow-hidden">
-                  <div 
-                    className="h-full bg-gradient-to-r from-[#0052FF] to-[#4D7CFF] rounded-full" 
-                    style={{ width: `${(currentSim.travelTime / currentSim.originalTime) * 100}%` }} 
+                  <div
+                    className="h-full bg-gradient-to-r from-[#0052FF] to-[#4D7CFF] rounded-full"
+                    style={{ width: `${currentSim.originalTime > 0 ? Math.min(100, (currentSim.travelTime / currentSim.originalTime) * 100) : 0}%` }}
                   />
                 </div>
               </div>
@@ -822,11 +835,11 @@ export default function ResultsPage() {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Max Speed</span>
-                  <span className="font-medium">20.0 m/s</span>
+                  <span className="font-medium">{currentSim.maxSpeed || '20.0'} m/s</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Min Speed</span>
-                  <span className="font-medium">5.0 m/s</span>
+                  <span className="font-medium">{currentSim.minSpeed || '5.0'} m/s</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Preemptions</span>
@@ -904,7 +917,7 @@ export default function ResultsPage() {
                 <tr className="bg-[#0052FF]/5">
                   <td className="py-4 text-[#0052FF] font-bold">Our ML System</td>
                   <td className="py-4 text-[#0052FF] font-bold">{currentSim.travelTime}s</td>
-                  <td className="py-4 text-[#0052FF] font-bold">{currentSim.stopsAvoided || 3}</td>
+                  <td className="py-4 text-[#0052FF] font-bold">{currentSim.mlStops ?? 0}</td>
                   <td className="py-4 text-[#0052FF] font-bold">{currentSim.improvement}%</td>
                   <td className="py-4 text-green-600 font-bold">Minimal</td>
                 </tr>
@@ -918,8 +931,8 @@ export default function ResultsPage() {
           <Link href="/simulate" className="btn-primary inline-flex items-center gap-2 px-8 py-4">
             Run New Simulation <ArrowRight className="w-4 h-4" />
           </Link>
-          <Link 
-            href={`/report?data=${encodeURIComponent(JSON.stringify(currentSim))}`}
+          <Link
+            href={buildReportUrl(currentSim as SimulationResult)}
             className="inline-flex items-center gap-2 px-8 py-4 border-2 border-blue-500 text-blue-500 rounded-full hover:bg-blue-50 transition"
           >
             <FileText className="w-4 h-4" />

@@ -4,147 +4,161 @@ from flask_cors import CORS
 import joblib
 import numpy as np
 import os
-import sys
+import math
 
 app = Flask(__name__)
 CORS(app)
 
 # Model path - points to the trained ML model
-model_path = r"C:\Users\huesh\Downloads\College Project\Emergency Vehicles Priority System\models\preemption_model.pkl"
+model_path = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "models",
+    "preemption_model.pkl",
+)
 
 model = None
 
-# Try to load ML model
 if os.path.exists(model_path):
     try:
         model = joblib.load(model_path)
-        print(" ML Model loaded successfully!")
+        print("ML Model loaded successfully!")
     except Exception as e:
         print(f"Error loading model: {e}")
         model = None
 else:
-    print(" Model not found - using fallback predictions")
+    print("Model not found - using route-accurate fallback predictions")
     print(f"Looking for: {model_path}")
 
-@app.route('/api/predict', methods=['POST'])
+
+@app.route("/api/predict", methods=["POST"])
 def predict():
-    """Predict optimal preemption using ML model"""
-    data = request.json
-    
-    # Get parameters from frontend
-    pickup = data.get('pickup', 'I1')
-    destination = data.get('destination', 'I4')
-    weather = data.get('weather', 'clear')
-    traffic = data.get('traffic', 'moderate')
-    criticality = data.get('criticality', 'normal')
-    road_condition = data.get('roadCondition', 'good')
-    layout_name = data.get('layout', 'Grid')
-    intersections_count = data.get('intersections', 4)
-    
-    # Calculate base time based on layout complexity
-    base_time = 180  # seconds without system for default grid
-    
-    # Base time depends on number of intersections
-    base_time = intersections_count * 45  # ~45 seconds per intersection
-    base_without_ml = intersections_count * 60
-    
-    # Convert to numeric values
-    weather_map = {'clear': 0, 'rain': 1, 'fog': 2, 'night': 3}
-    traffic_map = {'smooth': 0, 'moderate': 1, 'heavy': 2, 'severe': 3}
-    criticality_map = {'normal': 0, 'high': 1, 'critical': 2}
-    road_map = {'good': 0, 'wet': 1, 'blocked': 2}
-    
-    weather_val = weather_map.get(weather, 0)
-    traffic_val = traffic_map.get(traffic, 1)
-    criticality_val = criticality_map.get(criticality, 0)
-    road_val = road_map.get(road_condition, 0)
-    
-    # Calculate distance based on route (simplified)
-    route_distance = 50.0  # meters
-    
-    # Features for ML model: [distance, speed, queue_length, time_of_day, traffic_level, weather, road_type, intersection_type, is_peak, is_weekend]
-    features = np.array([[
-        route_distance,
-        13.89,          # EV speed (m/s) = 50 km/h
-        traffic_val * 2,  # queue length based on traffic
-        14,              # time of day (2 PM)
-        traffic_val,
-        weather_val,
-        road_val,
-        1,              # intersection type
-        0,              # is_peak
-        0               # is_weekend
-    ]])
-    
-    # Weather and traffic factors for fallback calculations
-    weather_factors = {'clear': 1.0, 'rain': 0.85, 'fog': 0.75, 'night': 0.9}
-    traffic_factors = {'smooth': 1.0, 'moderate': 0.8, 'heavy': 0.65, 'severe': 0.5}
-    criticality_factors = {'normal': 1.0, 'high': 0.85, 'critical': 0.7}
-    
-    # Use ML model if available
+    """Predict optimal preemption using ML model with route-accurate timing."""
+    data = request.json or {}
+
+    start = data.get("start") or data.get("pickup") or "I1"
+    end = data.get("end") or data.get("destination") or "I4"
+    weather = str(data.get("weather", "clear")).lower()
+    traffic = str(data.get("traffic", "moderate")).lower()
+    criticality = str(data.get("criticality", "normal")).lower()
+    road_condition = str(data.get("roadCondition", "good")).lower()
+    route_path = data.get("route_path") or []
+    route_distance = float(data.get("route_distance") or 0)
+
+    if not isinstance(route_path, list) or len(route_path) == 0:
+        route_path = [start] if start == end else [start, end]
+
+    if start == end or len(route_path) <= 1:
+        return jsonify({
+            "success": True,
+            "travel_time": 0,
+            "original_time": 0,
+            "improvement": 0,
+            "confidence": 98.0,
+            "preemptions": [],
+            "route": str(start),
+            "message": "Start and destination are the same intersection.",
+        })
+
+    signals_count = max(1, len(route_path) - 1)
+    if route_distance <= 0:
+        route_distance = signals_count * 200.0
+
+    weather_impact = {
+        "clear": (1.0, 0, 1.0),
+        "rain": (0.75, 2, 0.7),
+        "fog": (0.60, 3, 0.4),
+        "night": (0.85, 1, 0.8),
+    }
+    traffic_impact = {
+        "smooth": (0.1, 0),
+        "moderate": (0.3, 5),
+        "heavy": (0.6, 12),
+        "severe": (0.9, 25),
+    }
+    criticality_impact = {
+        "normal": (0.3, 0.5),
+        "high": (0.6, 0.75),
+        "critical": (1.0, 1.0),
+    }
+
+    weather_speed, reaction_delay, visibility = weather_impact.get(weather, (1.0, 0, 1.0))
+    traffic_density, avg_delay = traffic_impact.get(traffic, (0.3, 5))
+    priority_weight, signal_advantage = criticality_impact.get(criticality, (0.3, 0.5))
+
+    cruise_speed = max(5.0, min(20.0, 13.5 * weather_speed * (1.0 - traffic_density * 0.5)))
+    base_time = round(reaction_delay + route_distance / cruise_speed)
+
+    trad_stops = min(signals_count, max(1, round(signals_count * (0.6 + traffic_density * 0.35))))
+    ml_stops = min(
+        trad_stops,
+        math.floor(signals_count * (1.0 - signal_advantage) * (0.5 + traffic_density * 0.5)),
+    )
+
+    trad_signal_delay = trad_stops * 12
+    ml_signal_delay = ml_stops * 4
+    trad_traffic_delay = signals_count * avg_delay
+    ml_traffic_delay = signals_count * round(avg_delay * (1.0 - priority_weight * 0.6))
+
+    original_time = base_time + trad_signal_delay + trad_traffic_delay
+    travel_time = base_time + ml_signal_delay + ml_traffic_delay
+    improvement = round((original_time - travel_time) / original_time * 100, 1) if original_time > 0 else 0.0
+
+    # Confidence from ML model if loaded, otherwise condition-based confidence
+    weather_map = {"clear": 0, "rain": 1, "fog": 2, "night": 3}
+    traffic_map = {"smooth": 0, "moderate": 1, "heavy": 2, "severe": 3}
+    road_map = {"good": 0, "wet": 1, "blocked": 2}
+
+    default_conf = 98 - (3 if visibility < 0.5 else 0) - (2 if traffic_density > 0.7 else 0) + (1 if criticality == "critical" else 0)
+    confidence = float(max(85, min(99, default_conf)))
+
     if model is not None:
         try:
+            features = np.array([[
+                route_distance,
+                cruise_speed,
+                traffic_map.get(traffic, 1) * 2,
+                14,
+                traffic_map.get(traffic, 1),
+                weather_map.get(weather, 0),
+                road_map.get(road_condition, 0),
+                1,
+                0,
+                0,
+            ]])
             prediction = model.predict_proba(features)[0]
-            confidence = float(prediction[1] * 100)
-            confidence = min(confidence, 100)
-            
-            # Calculate travel time based on ML prediction
-            travel_time = base_time * (1 - (confidence / 200))  # Better confidence means faster time
-            travel_time = round(travel_time, 1)
-            improvement = round((base_without_ml - travel_time) / base_without_ml * 100, 1)
+            confidence = round(min(100.0, max(50.0, float(prediction[1] * 100))), 1)
         except Exception as e:
             print(f"Prediction error: {e}")
-            # Fallback to static calculations
-            confidence = 85.0
-            travel_time = base_time * weather_factors.get(weather, 1) * traffic_factors.get(traffic, 1) * criticality_factors.get(criticality, 1)
-            travel_time = round(travel_time, 1)
-            improvement = round((base_without_ml - travel_time) / base_without_ml * 100, 1)
-    else:
-        # Fallback without ML model
-        confidence = 75.0
-        travel_time = base_time * weather_factors.get(weather, 1) * traffic_factors.get(traffic, 1) * criticality_factors.get(criticality, 1)
-        travel_time = round(travel_time, 1)
-        improvement = round((base_without_ml - travel_time) / base_without_ml * 100, 1)
-    
-    weather_factor = {'clear': 1.0, 'rain': 1.15, 'fog': 1.25, 'night': 1.05}
-    traffic_factor = {'smooth': 1.0, 'moderate': 1.3, 'heavy': 1.8, 'severe': 2.5}
-    criticality_factor = {'normal': 1.0, 'high': 0.85, 'critical': 0.7}
-    road_factor = {'good': 1.0, 'wet': 1.1, 'blocked': 2.0}
-    
-    travel_time = base_time * weather_factor.get(weather, 1.0) * traffic_factor.get(traffic, 1.0) * criticality_factor.get(criticality, 1.0) * road_factor.get(road_condition, 1.0)
-    travel_time = round(travel_time, 1)
-    
-    improvement = round((base_time - travel_time) / base_time * 100, 1)
-    
-    # Calculate preemptions based on route
-    preemptions = ['I2', 'I4']
-    if traffic == 'severe' or traffic == 'heavy':
-        preemptions.append('I3')
-    
+
+    preemptions = route_path[1:]
+
     return jsonify({
-        'success': True,
-        'travel_time': travel_time,
-        'improvement': improvement,
-        'confidence': round(confidence, 1),
-        'preemptions': preemptions,
-        'route': f'{pickup} -> I2 -> I4 -> {destination}',
-        'message': f'ML Prediction: {improvement}% faster with {confidence:.0f}% confidence'
+        "success": True,
+        "travel_time": travel_time,
+        "original_time": original_time,
+        "improvement": improvement,
+        "confidence": round(confidence, 1),
+        "preemptions": preemptions,
+        "route": " -> ".join(str(x) for x in route_path),
+        "message": f"ML Prediction: {improvement}% faster with {confidence:.0f}% confidence",
     })
 
-@app.route('/api/health', methods=['GET'])
+
+@app.route("/api/health", methods=["GET"])
 def health():
-    """Health check endpoint"""
+    """Health check endpoint."""
     return jsonify({
-        'status': 'ok',
-        'model_loaded': model is not None,
-        'model_path': model_path
+        "status": "ok",
+        "model_loaded": model is not None,
+        "model_path": model_path,
     })
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     print("=" * 50)
     print("EV Priority System - ML Prediction API")
     print("=" * 50)
-    print(f"Starting server on http://localhost:5001")
+    print("Starting server on http://localhost:5001")
     print("Press Ctrl+C to stop")
     print("=" * 50)
-    app.run(debug=True, port=5001, host='0.0.0.0')
+    app.run(debug=True, port=5001, host="0.0.0.0")
