@@ -120,6 +120,12 @@ const RoadLayoutBuilder = ({
   const [criticality, setCriticality] =
     useState<SimulationConditions['criticality']>('normal');
   const [liveTelemetry, setLiveTelemetry] = useState<LiveTelemetry | null>(null);
+  const [completedSummary, setCompletedSummary] = useState<{
+    elapsedTime: number;
+    distanceCovered: number;
+    averageSpeed: string;
+    preemptions: number;
+  } | null>(null);
   const [isAnimating, setIsAnimating] = useState(false);
 
   const rafRef = useRef<number | null>(null);
@@ -156,6 +162,7 @@ const RoadLayoutBuilder = ({
   // Reset start/end selection & stop active animation when layout changes
   useEffect(() => {
     stopAnimation();
+    setCompletedSummary(null);
     const firstId = currentLayout.intersections[0]?.id || 'I1';
     const lastId =
       currentLayout.intersections[currentLayout.intersections.length - 1]?.id || firstId;
@@ -166,6 +173,7 @@ const RoadLayoutBuilder = ({
   // Cancel animation cleanly if user edits route or conditions mid-run
   const handleParamChange = (fn: () => void) => {
     if (isAnimating) stopAnimation();
+    setCompletedSummary(null);
     fn();
   };
 
@@ -210,12 +218,23 @@ const RoadLayoutBuilder = ({
     const durationMs = computeAnimationDurationMs(simResult);
     if (!simResult.reachable || durationMs <= 0) {
       setLiveTelemetry(null);
+      setCompletedSummary(
+        simResult.reachable
+          ? {
+              elapsedTime: 0,
+              distanceCovered: 0,
+              averageSpeed: simResult.averageSpeed,
+              preemptions: 0,
+            }
+          : null
+      );
       setIsAnimating(false);
       onTelemetryUpdate?.(null);
       onAnimationStateChange?.(false);
       return;
     }
 
+    setCompletedSummary(null);
     setIsAnimating(true);
     onAnimationStateChange?.(true);
 
@@ -238,7 +257,13 @@ const RoadLayoutBuilder = ({
         rafRef.current = requestAnimationFrame(tick);
       } else {
         rafRef.current = null;
-        // Smooth brief hold at destination before fading back to idle
+        setCompletedSummary({
+          elapsedTime: simResult.travelTime,
+          distanceCovered: simResult.totalDistance,
+          averageSpeed: simResult.averageSpeed,
+          preemptions: simResult.preemptions,
+        });
+        // Smooth brief hold at destination before transitioning HUD calmly to Complete
         endHoldTimerRef.current = setTimeout(() => {
           if (runIdRef.current !== activeRunId) return;
           setLiveTelemetry(null);
@@ -246,7 +271,7 @@ const RoadLayoutBuilder = ({
           onTelemetryUpdate?.(null);
           onAnimationStateChange?.(false);
           endHoldTimerRef.current = null;
-        }, 700);
+        }, 500);
       }
     };
 
@@ -625,41 +650,71 @@ const RoadLayoutBuilder = ({
             </svg>
           </div>
 
-          {/* Live Telemetry HUD Strip (synchronized during animation) */}
-          {liveTelemetry && (
-            <div className="mt-3 p-2.5 rounded-lg bg-[#0F172A] text-white flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-3">
-                <span className="font-mono text-blue-300">
-                  t={liveTelemetry.elapsedTime}s
-                </span>
-                <span className="font-mono text-slate-300">
-                  {liveTelemetry.distanceCovered}m
-                </span>
-                <span className="font-mono text-emerald-300">
-                  {liveTelemetry.currentSpeed.toFixed(1)} m/s
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                {liveTelemetry.activePreemption ? (
-                  <span
-                    className={`px-2 py-0.5 rounded-full font-semibold ${
-                      liveTelemetry.activePreemption.phase === 'green'
-                        ? 'bg-green-500/20 text-green-300 border border-green-500/40'
-                        : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                    }`}
-                  >
-                    {liveTelemetry.activePreemption.intersectionId}{' '}
-                    {liveTelemetry.activePreemption.phase.toUpperCase()}
-                  </span>
-                ) : (
-                  <span className="text-slate-400">Cruising</span>
-                )}
-                <span className="text-slate-300">
-                  Preemptions: {liveTelemetry.completedPreemptions}
-                </span>
-              </div>
+          {/* Always-mounted Telemetry HUD Strip (zero layout shift, smooth state transitions) */}
+          <div
+            className={`mt-3 px-3 py-2.5 min-h-[42px] rounded-lg text-white flex flex-wrap items-center justify-between gap-2 text-xs transition-colors duration-500 ease-in-out ${
+              liveTelemetry
+                ? 'bg-[#0F172A] shadow-sm'
+                : completedSummary
+                ? 'bg-[#1E293B]'
+                : 'bg-[#334155]/90'
+            }`}
+          >
+            <div className="flex items-center gap-3 font-mono tabular-nums">
+              <span
+                className={`min-w-[44px] transition-colors duration-300 ${
+                  liveTelemetry ? 'text-blue-300' : 'text-slate-300'
+                }`}
+              >
+                t={liveTelemetry ? liveTelemetry.elapsedTime : completedSummary ? completedSummary.elapsedTime : 0}s
+              </span>
+              <span className="min-w-[48px] text-slate-300">
+                {liveTelemetry ? liveTelemetry.distanceCovered : completedSummary ? completedSummary.distanceCovered : 0}m
+              </span>
+              <span
+                className={`min-w-[60px] transition-colors duration-300 ${
+                  liveTelemetry ? 'text-emerald-300' : 'text-slate-300'
+                }`}
+              >
+                {liveTelemetry
+                  ? `${liveTelemetry.currentSpeed.toFixed(1)} m/s`
+                  : completedSummary
+                  ? `${completedSummary.averageSpeed} m/s`
+                  : '0.0 m/s'}
+              </span>
             </div>
-          )}
+            <div className="flex items-center gap-2.5">
+              <span
+                className={`min-w-[92px] text-center px-2.5 py-0.5 rounded-full font-semibold border transition-all duration-300 ease-in-out ${
+                  liveTelemetry?.activePreemption?.phase === 'green'
+                    ? 'bg-green-500/20 text-green-300 border-green-500/40'
+                    : liveTelemetry?.activePreemption?.phase === 'yellow'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : liveTelemetry
+                    ? 'bg-blue-500/15 text-blue-200 border-blue-400/30'
+                    : completedSummary
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-slate-600/30 text-slate-300 border-slate-500/30'
+                }`}
+              >
+                {liveTelemetry?.activePreemption
+                  ? `${liveTelemetry.activePreemption.intersectionId} ${liveTelemetry.activePreemption.phase.toUpperCase()}`
+                  : liveTelemetry
+                  ? 'Cruising'
+                  : completedSummary
+                  ? 'Complete'
+                  : 'Ready'}
+              </span>
+              <span className="text-slate-300 font-mono tabular-nums min-w-[98px] text-right">
+                Preemptions:{' '}
+                {liveTelemetry
+                  ? liveTelemetry.completedPreemptions
+                  : completedSummary
+                  ? completedSummary.preemptions
+                  : 0}
+              </span>
+            </div>
+          </div>
 
           {/* Active Route Summary */}
           <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs">
