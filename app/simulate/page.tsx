@@ -1,12 +1,13 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { Brain, Zap, FileText, Menu, X } from 'lucide-react';
 import Logo from '@/components/Logo';
 import {
   LAYOUT_COUNT,
+  LiveTelemetry,
   RoadLayout,
   SimulationConditions,
   SimulationResult,
@@ -34,16 +35,21 @@ function saveSimulationToHistory(result: SimulationResult) {
     timestamp: Date.now(),
   };
 
-  const stored = localStorage.getItem(STORAGE_KEY);
-  const simulations = stored ? JSON.parse(stored) : [];
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    const parsed = stored ? JSON.parse(stored) : [];
+    const simulations = Array.isArray(parsed) ? parsed : [];
 
-  simulations.unshift(simulationWithMeta);
-  if (simulations.length > 10) {
-    simulations.pop();
+    simulations.unshift(simulationWithMeta);
+    if (simulations.length > 10) {
+      simulations.pop();
+    }
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(simulations));
+    window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY }));
+  } catch {
+    // Ignore storage quota/serialization errors
   }
-
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(simulations));
-  window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY }));
 }
 
 function buildReportHref(result: SimulationResult): string {
@@ -64,6 +70,8 @@ function buildReportHref(result: SimulationResult): string {
 export default function SimulatePage() {
   const [mounted, setMounted] = useState(false);
   const [isSimulating, setIsSimulating] = useState(false);
+  const [isAnimating, setIsAnimating] = useState(false);
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveTelemetry | null>(null);
   const [simulationResult, setSimulationResult] = useState<SimulationResult | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -71,72 +79,85 @@ export default function SimulatePage() {
     setMounted(true);
   }, []);
 
+  const handleTelemetryUpdate = useCallback((telemetry: LiveTelemetry | null) => {
+    setLiveTelemetry(telemetry);
+  }, []);
+
+  const handleAnimationStateChange = useCallback((running: boolean) => {
+    setIsAnimating(running);
+  }, []);
+
+  const handleRunSimulation = useCallback(
+    async (
+      layout: RoadLayout,
+      startPoint: string,
+      endPoint: string,
+      conditions: SimulationConditions
+    ): Promise<SimulationResult> => {
+      setIsSimulating(true);
+
+      // Compute exact deterministic route-based simulation
+      const baseResult = simulateRoute(layout, startPoint, endPoint, conditions);
+      let finalResult = baseResult;
+
+      // Optionally enrich confidence from local ML API if running (short timeout so UI stays snappy)
+      if (baseResult.reachable && baseResult.roadSegmentsCount > 0) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 700);
+        try {
+          const response = await fetch('http://localhost:5001/api/predict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              layout: layout.name,
+              intersections: baseResult.intersectionsCount,
+              roads: baseResult.roadSegmentsCount,
+              route_path: baseResult.routePath,
+              route_distance: baseResult.totalDistance,
+              start: startPoint,
+              end: endPoint,
+              pickup: startPoint,
+              destination: endPoint,
+              weather: baseResult.weather,
+              traffic: baseResult.traffic,
+              criticality: baseResult.criticality,
+            }),
+          });
+
+          if (response.ok) {
+            const data = await response.json();
+            const apiConfidence = Number(data?.confidence);
+            if (Number.isFinite(apiConfidence) && apiConfidence >= 50 && apiConfidence <= 100) {
+              finalResult = simulateRoute(layout, startPoint, endPoint, conditions, {
+                overrideConfidence: apiConfidence,
+                dataSource: 'ml-api',
+              });
+            }
+          }
+        } catch {
+          // Fallback silently to deterministic route simulation when local API is not running
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      }
+
+      const resultWithTime: SimulationResult = {
+        ...finalResult,
+        timestamp: Date.now(),
+      };
+
+      setSimulationResult(resultWithTime);
+      saveSimulationToHistory(resultWithTime);
+      setIsSimulating(false);
+      return resultWithTime;
+    },
+    []
+  );
+
   if (!mounted) return null;
 
-  const handleRunSimulation = async (
-    layout: RoadLayout,
-    startPoint: string,
-    endPoint: string,
-    conditions: SimulationConditions
-  ) => {
-    setIsSimulating(true);
-
-    // Compute exact deterministic route-based simulation
-    const baseResult = simulateRoute(layout, startPoint, endPoint, conditions);
-
-    let finalResult = baseResult;
-
-    // Optionally enrich confidence from local ML API if running (short timeout so UI stays snappy)
-    if (baseResult.reachable && baseResult.roadSegmentsCount > 0) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 700);
-      try {
-        const response = await fetch('http://localhost:5001/api/predict', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            layout: layout.name,
-            intersections: baseResult.intersectionsCount,
-            roads: baseResult.roadSegmentsCount,
-            route_path: baseResult.routePath,
-            route_distance: baseResult.totalDistance,
-            start: startPoint,
-            end: endPoint,
-            pickup: startPoint,
-            destination: endPoint,
-            weather: baseResult.weather,
-            traffic: baseResult.traffic,
-            criticality: baseResult.criticality,
-          }),
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          const apiConfidence = Number(data?.confidence);
-          if (Number.isFinite(apiConfidence) && apiConfidence >= 50 && apiConfidence <= 100) {
-            finalResult = simulateRoute(layout, startPoint, endPoint, conditions, {
-              overrideConfidence: apiConfidence,
-              dataSource: 'ml-api',
-            });
-          }
-        }
-      } catch {
-        // Fallback silently to deterministic route simulation when local API is not running
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    }
-
-    const resultWithTime: SimulationResult = {
-      ...finalResult,
-      timestamp: Date.now(),
-    };
-
-    setSimulationResult(resultWithTime);
-    saveSimulationToHistory(resultWithTime);
-    setIsSimulating(false);
-  };
+  const activeBusy = isSimulating || isAnimating;
 
   return (
     <div className="min-h-screen bg-[#FAFAFA]">
@@ -221,11 +242,11 @@ export default function SimulatePage() {
           <div className="badge-section mb-6 sm:mb-8">
             <span
               className={`badge-dot ${
-                isSimulating ? 'bg-[#ef4444]' : 'bg-[#22c55e]'
-              } ${isSimulating ? 'animate-pulse' : ''}`}
+                activeBusy ? 'bg-[#ef4444]' : 'bg-[#22c55e]'
+              } ${activeBusy ? 'animate-pulse' : ''}`}
             ></span>
             <span className="font-mono text-[10px] sm:text-xs uppercase tracking-[0.15em] text-[#0052FF]">
-              {isSimulating ? 'LIVE SIMULATION RUNNING' : 'ML-Powered Simulation'}
+              {activeBusy ? 'LIVE SIMULATION RUNNING' : 'ML-Powered Simulation'}
             </span>
           </div>
 
@@ -245,6 +266,8 @@ export default function SimulatePage() {
             <div className="lg:col-span-2">
               <RoadLayoutBuilder
                 onRunSimulation={handleRunSimulation}
+                onTelemetryUpdate={handleTelemetryUpdate}
+                onAnimationStateChange={handleAnimationStateChange}
                 isSimulating={isSimulating}
               />
             </div>
@@ -257,51 +280,90 @@ export default function SimulatePage() {
               </h3>
 
               {simulationResult ? (
-                <div className="space-y-4 sm:space-y-5">
-                  <div className="bg-gradient-to-r from-[#F1F5F9] to-white rounded-xl p-4 sm:p-6 text-center border border-[#0052FF]/20">
-                    <div className="text-3xl sm:text-4xl font-bold gradient-text mb-2">
+                <div className="space-y-4">
+                  <div className="bg-gradient-to-r from-[#F1F5F9] to-white rounded-xl p-4 sm:p-5 text-center border border-[#0052FF]/20">
+                    <div className="text-3xl sm:text-4xl font-bold gradient-text mb-1">
                       {simulationResult.travelTime}s
                     </div>
                     <div className="text-xs sm:text-sm text-[#64748B]">ML Travel Time</div>
                     <div className="text-xs sm:text-sm text-[#22c55e] font-medium mt-1">
-                      {simulationResult.startPoint === simulationResult.endPoint
+                      {!simulationResult.reachable
+                        ? 'Route unreachable'
+                        : simulationResult.startPoint === simulationResult.endPoint
                         ? 'Already at destination'
                         : `+${simulationResult.improvement}% faster (${simulationResult.timeSaved}s saved)`}
                     </div>
+                    {liveTelemetry && (
+                      <div className="mt-3">
+                        <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-[#0052FF] rounded-full"
+                            style={{ width: `${Math.round(liveTelemetry.progress * 100)}%` }}
+                          />
+                        </div>
+                        <div className="text-[11px] text-[#64748B] mt-1 font-mono">
+                          Live: t={liveTelemetry.elapsedTime}s • {liveTelemetry.distanceCovered}m /{' '}
+                          {simulationResult.totalDistance}m
+                        </div>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3 sm:gap-4">
-                    <div className="card text-center py-3 sm:py-4 px-2">
-                      <div className="text-xl sm:text-2xl font-bold text-[#0F172A]">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="card text-center py-3 px-2">
+                      <div className="text-xl font-bold text-[#0F172A]">
                         {simulationResult.intersectionsCount}
                       </div>
-                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-1">
+                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-0.5">
                         Route Intersections
                       </div>
                     </div>
-                    <div className="card text-center py-3 sm:py-4 px-2">
-                      <div className="text-xl sm:text-2xl font-bold text-[#0F172A]">
-                        {simulationResult.preemptions}
+                    <div className="card text-center py-3 px-2">
+                      <div className="text-xl font-bold text-[#0F172A]">
+                        {liveTelemetry
+                          ? liveTelemetry.completedPreemptions
+                          : simulationResult.preemptions}
                       </div>
-                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-1">
+                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-0.5">
                         Preemptions
                       </div>
                     </div>
-                    <div className="card text-center py-3 sm:py-4 px-2">
-                      <div className="text-xl sm:text-2xl font-bold text-[#0F172A]">
+                    <div className="card text-center py-3 px-2">
+                      <div className="text-xl font-bold text-[#0F172A]">
                         {simulationResult.confidence}%
                       </div>
-                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-1">
+                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-0.5">
                         ML Confidence
                       </div>
                     </div>
-                    <div className="card text-center py-3 sm:py-4 px-2">
-                      <div className="text-xl sm:text-2xl font-bold text-[#64748B]">
+                    <div className="card text-center py-3 px-2">
+                      <div className="text-xl font-bold text-[#64748B]">
                         {simulationResult.originalTime}s
                       </div>
-                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-1">
+                      <div className="text-[10px] sm:text-xs text-[#64748B] mt-0.5">
                         Without ML
                       </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+                    <div className="p-2 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0]">
+                      <div className="font-bold text-[#0F172A]">
+                        {simulationResult.totalDistance}m
+                      </div>
+                      <div className="text-[#64748B]">Distance</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0]">
+                      <div className="font-bold text-[#0F172A]">
+                        {simulationResult.averageSpeed} m/s
+                      </div>
+                      <div className="text-[#64748B]">Avg Speed</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0]">
+                      <div className="font-bold text-green-600">
+                        {simulationResult.stopsAvoided}
+                      </div>
+                      <div className="text-[#64748B]">Stops Saved</div>
                     </div>
                   </div>
 
@@ -318,9 +380,9 @@ export default function SimulatePage() {
                         ? simulationResult.routePath.join(' → ')
                         : 'Unreachable'}
                     </div>
-                    <div className="text-[11px] text-[#64748B]">
-                      {simulationResult.totalDistance}m • {simulationResult.weather} •{' '}
-                      {simulationResult.traffic} • {simulationResult.criticality}
+                    <div className="text-[11px] text-[#64748B] capitalize">
+                      {simulationResult.weather} • {simulationResult.traffic} •{' '}
+                      {simulationResult.criticality}
                     </div>
                   </div>
 

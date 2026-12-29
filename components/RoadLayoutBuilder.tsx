@@ -1,12 +1,17 @@
 'use client';
 
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   PRE_INSTALLED_LAYOUTS,
   findShortestPath,
   computeLayoutBounds,
+  computeAnimationDurationMs,
+  buildLiveTelemetry,
   RoadLayout,
   SimulationConditions,
+  SimulationResult,
+  LiveTelemetry,
+  SignalLightColor,
 } from '@/lib/simulation';
 
 interface RoadLayoutBuilderProps {
@@ -15,12 +20,96 @@ interface RoadLayoutBuilderProps {
     startPoint: string,
     endPoint: string,
     conditions: SimulationConditions
-  ) => void;
+  ) => SimulationResult | Promise<SimulationResult>;
+  onTelemetryUpdate?: (telemetry: LiveTelemetry | null) => void;
+  onAnimationStateChange?: (running: boolean) => void;
   isSimulating: boolean;
+}
+
+const LIGHT_TRANSITION_STYLE: React.CSSProperties = {
+  transition: 'fill 260ms ease-in-out, opacity 260ms ease-in-out',
+};
+
+function TrafficSignalHead({
+  x,
+  y,
+  color,
+}: {
+  x: number;
+  y: number;
+  color: SignalLightColor;
+}) {
+  const redOn = color === 'red';
+  const yellowOn = color === 'yellow';
+  const greenOn = color === 'green';
+
+  return (
+    <g transform={`translate(${x}, ${y})`}>
+      <rect
+        x={0}
+        y={0}
+        width={14}
+        height={34}
+        rx={4}
+        fill="#1f2937"
+        stroke="#374151"
+        strokeWidth={2}
+      />
+      {/* Soft glow halos behind active light */}
+      <circle
+        cx={7}
+        cy={7}
+        r={8}
+        fill="#ef4444"
+        opacity={redOn ? 0.35 : 0}
+        style={LIGHT_TRANSITION_STYLE}
+      />
+      <circle
+        cx={7}
+        cy={17}
+        r={8}
+        fill="#fbbf24"
+        opacity={yellowOn ? 0.45 : 0}
+        style={LIGHT_TRANSITION_STYLE}
+      />
+      <circle
+        cx={7}
+        cy={27}
+        r={8}
+        fill="#22c55e"
+        opacity={greenOn ? 0.45 : 0}
+        style={LIGHT_TRANSITION_STYLE}
+      />
+      {/* Signal bulbs */}
+      <circle
+        cx={7}
+        cy={7}
+        r={4.2}
+        fill={redOn ? '#ef4444' : '#7f1d1d'}
+        style={LIGHT_TRANSITION_STYLE}
+      />
+      <circle
+        cx={7}
+        cy={17}
+        r={4.2}
+        fill={yellowOn ? '#fbbf24' : '#78350f'}
+        style={LIGHT_TRANSITION_STYLE}
+      />
+      <circle
+        cx={7}
+        cy={27}
+        r={4.2}
+        fill={greenOn ? '#22c55e' : '#14532d'}
+        style={LIGHT_TRANSITION_STYLE}
+      />
+    </g>
+  );
 }
 
 const RoadLayoutBuilder = ({
   onRunSimulation,
+  onTelemetryUpdate,
+  onAnimationStateChange,
   isSimulating,
 }: RoadLayoutBuilderProps) => {
   const [selectedLayout, setSelectedLayout] = useState('grid');
@@ -28,45 +117,57 @@ const RoadLayoutBuilder = ({
   const [endPoint, setEndPoint] = useState('I4');
   const [weather, setWeather] = useState<SimulationConditions['weather']>('clear');
   const [traffic, setTraffic] = useState<SimulationConditions['traffic']>('moderate');
-  const [criticality, setCriticality] = useState<SimulationConditions['criticality']>('normal');
-  const [vehiclePosition, setVehiclePosition] = useState<{
-    x: number;
-    y: number;
-    rotation: number;
-  } | null>(null);
-  const [signalStates, setSignalStates] = useState<
-    Record<string, { north: string; south: string; east: string; west: string }>
-  >({});
-  const [vehicleTrail, setVehicleTrail] = useState<{ x: number; y: number }[]>([]);
-  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const [criticality, setCriticality] =
+    useState<SimulationConditions['criticality']>('normal');
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveTelemetry | null>(null);
+  const [isAnimating, setIsAnimating] = useState(false);
+
+  const rafRef = useRef<number | null>(null);
+  const endHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runIdRef = useRef(0);
 
   const currentLayout =
     PRE_INSTALLED_LAYOUTS[selectedLayout as keyof typeof PRE_INSTALLED_LAYOUTS] ||
     PRE_INSTALLED_LAYOUTS.grid;
 
-  const clearTimers = () => {
-    for (const id of timersRef.current) {
-      clearTimeout(id);
+  const stopAnimation = useCallback(() => {
+    runIdRef.current += 1;
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
     }
-    timersRef.current = [];
-  };
+    if (endHoldTimerRef.current !== null) {
+      clearTimeout(endHoldTimerRef.current);
+      endHoldTimerRef.current = null;
+    }
+    setLiveTelemetry(null);
+    setIsAnimating(false);
+    onTelemetryUpdate?.(null);
+    onAnimationStateChange?.(false);
+  }, [onTelemetryUpdate, onAnimationStateChange]);
 
   useEffect(() => {
-    return () => clearTimers();
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (endHoldTimerRef.current !== null) clearTimeout(endHoldTimerRef.current);
+    };
   }, []);
 
-  // Reset start/end selection when changing layouts
+  // Reset start/end selection & stop active animation when layout changes
   useEffect(() => {
-    clearTimers();
-    setVehiclePosition(null);
-    setVehicleTrail([]);
-    setSignalStates({});
+    stopAnimation();
     const firstId = currentLayout.intersections[0]?.id || 'I1';
     const lastId =
       currentLayout.intersections[currentLayout.intersections.length - 1]?.id || firstId;
     setStartPoint(firstId);
     setEndPoint(lastId);
-  }, [selectedLayout, currentLayout]);
+  }, [selectedLayout, currentLayout, stopAnimation]);
+
+  // Cancel animation cleanly if user edits route or conditions mid-run
+  const handleParamChange = (fn: () => void) => {
+    if (isAnimating) stopAnimation();
+    fn();
+  };
 
   // Compute exact shortest route for preview highlighting and validation
   const routePreview = useMemo(
@@ -74,7 +175,6 @@ const RoadLayoutBuilder = ({
     [currentLayout, startPoint, endPoint]
   );
 
-  // Set of edges on the active shortest path for highlighting
   const routeEdgeSet = useMemo(() => {
     const s = new Set<string>();
     for (const seg of routePreview.segments) {
@@ -94,147 +194,69 @@ const RoadLayoutBuilder = ({
     [currentLayout]
   );
 
-  const handleRun = () => {
-    animateVehicle();
-    onRunSimulation(currentLayout, startPoint, endPoint, {
+  const handleRun = async () => {
+    stopAnimation();
+    const activeRunId = runIdRef.current;
+
+    const simResult = await onRunSimulation(currentLayout, startPoint, endPoint, {
       weather,
       traffic,
       criticality,
     });
-  };
 
-  // Animate emergency vehicle along the exact shortest route
-  const animateVehicle = () => {
-    clearTimers();
-    setVehicleTrail([]);
-    setSignalStates({});
+    // If user switched layouts or started another run while awaiting API, abort
+    if (runIdRef.current !== activeRunId) return;
 
-    const intersections = currentLayout.intersections;
-    if (!intersections || intersections.length === 0) return;
-
-    const route = findShortestPath(currentLayout, startPoint, endPoint);
-    if (!route.reachable || route.path.length < 2) {
-      setVehiclePosition(null);
+    const durationMs = computeAnimationDurationMs(simResult);
+    if (!simResult.reachable || durationMs <= 0) {
+      setLiveTelemetry(null);
+      setIsAnimating(false);
+      onTelemetryUpdate?.(null);
+      onAnimationStateChange?.(false);
       return;
     }
 
-    const detailedPath = generateDetailedPath(route.path, intersections);
-    if (detailedPath.length === 0) {
-      setVehiclePosition(null);
-      return;
-    }
+    setIsAnimating(true);
+    onAnimationStateChange?.(true);
 
-    detailedPath.forEach((point: { x: number; y: number }, index: number) => {
-      const t = setTimeout(() => {
-        const prevPoint = index > 0 ? detailedPath[index - 1] : point;
-        const nextPoint = index < detailedPath.length - 1 ? detailedPath[index + 1] : point;
-        const dx = index > 0 ? point.x - prevPoint.x : nextPoint.x - point.x;
-        const dy = index > 0 ? point.y - prevPoint.y : nextPoint.y - point.y;
-        const rotation = Math.atan2(dy, dx) * (180 / Math.PI);
-        const heading = ((rotation % 360) + 360) % 360;
+    // Emit initial frame immediately (smooth departure from origin with GREEN light)
+    const initial = buildLiveTelemetry(simResult, currentLayout, 0);
+    setLiveTelemetry(initial);
+    onTelemetryUpdate?.(initial);
 
-        setVehiclePosition({ x: point.x, y: point.y, rotation });
+    const startTime = performance.now();
 
-        setVehicleTrail((prev) => {
-          const newTrail = [...prev, { x: point.x, y: point.y }];
-          return newTrail.slice(-30);
-        });
+    const tick = (now: number) => {
+      if (runIdRef.current !== activeRunId) return;
+      const rawProgress = (now - startTime) / durationMs;
+      const progress = Math.max(0, Math.min(1, rawProgress));
+      const frame = buildLiveTelemetry(simResult, currentLayout, progress);
+      setLiveTelemetry(frame);
+      onTelemetryUpdate?.(frame);
 
-        // Preempt nearby intersection that lies on the route
-        const nearbyInter = intersections.find(
-          (i) =>
-            route.path.includes(i.id) &&
-            Math.hypot(i.x - point.x, i.y - point.y) < 95
-        );
-
-        if (nearbyInter) {
-          let direction = 'north';
-          if (heading >= 315 || heading < 45) {
-            direction = 'west'; // Moving East, approaching from West
-          } else if (heading >= 45 && heading < 135) {
-            direction = 'north'; // Moving South, approaching from North
-          } else if (heading >= 135 && heading < 225) {
-            direction = 'east'; // Moving West, approaching from East
-          } else {
-            direction = 'south'; // Moving North, approaching from South
-          }
-
-          setSignalStates((prev) => ({
-            ...prev,
-            [nearbyInter.id]: {
-              north: direction === 'north' ? 'yellow' : 'red',
-              south: direction === 'south' ? 'yellow' : 'red',
-              east: direction === 'east' ? 'yellow' : 'red',
-              west: direction === 'west' ? 'yellow' : 'red',
-            },
-          }));
-
-          const greenTimer = setTimeout(() => {
-            setSignalStates((prev) => ({
-              ...prev,
-              [nearbyInter.id]: {
-                north: direction === 'north' ? 'green' : 'red',
-                south: direction === 'south' ? 'green' : 'red',
-                east: direction === 'east' ? 'green' : 'red',
-                west: direction === 'west' ? 'green' : 'red',
-              },
-            }));
-          }, 300);
-          timersRef.current.push(greenTimer);
-
-          const resetTimer = setTimeout(() => {
-            setSignalStates((prev) => ({
-              ...prev,
-              [nearbyInter.id]: {
-                north: 'red',
-                south: 'red',
-                east: 'red',
-                west: 'red',
-              },
-            }));
-          }, 1600);
-          timersRef.current.push(resetTimer);
-        }
-      }, index * 90);
-      timersRef.current.push(t);
-    });
-
-    const endTimer = setTimeout(() => {
-      setVehiclePosition(null);
-      setVehicleTrail([]);
-      setSignalStates({});
-    }, detailedPath.length * 90 + 500);
-    timersRef.current.push(endTimer);
-  };
-
-  // Generate smooth points along each road segment
-  const generateDetailedPath = (
-    intersectionIds: string[],
-    intersections: RoadLayout['intersections']
-  ) => {
-    const detailedPath: { x: number; y: number }[] = [];
-
-    for (let i = 0; i < intersectionIds.length - 1; i++) {
-      const current = intersections.find((inter) => inter.id === intersectionIds[i]);
-      const next = intersections.find((inter) => inter.id === intersectionIds[i + 1]);
-
-      if (current && next) {
-        const steps = 14;
-        const startStep = i === 0 ? 0 : 1;
-        for (let j = startStep; j <= steps; j++) {
-          const ratio = j / steps;
-          const ease =
-            ratio < 0.5 ? 2 * ratio * ratio : 1 - Math.pow(-2 * ratio + 2, 2) / 2;
-          detailedPath.push({
-            x: current.x + (next.x - current.x) * ease,
-            y: current.y + (next.y - current.y) * ease,
-          });
-        }
+      if (progress < 1) {
+        rafRef.current = requestAnimationFrame(tick);
+      } else {
+        rafRef.current = null;
+        // Smooth brief hold at destination before fading back to idle
+        endHoldTimerRef.current = setTimeout(() => {
+          if (runIdRef.current !== activeRunId) return;
+          setLiveTelemetry(null);
+          setIsAnimating(false);
+          onTelemetryUpdate?.(null);
+          onAnimationStateChange?.(false);
+          endHoldTimerRef.current = null;
+        }, 700);
       }
-    }
+    };
 
-    return detailedPath;
+    rafRef.current = requestAnimationFrame(tick);
   };
+
+  const vehiclePosition = liveTelemetry?.vehiclePosition || null;
+  const vehicleTrail = liveTelemetry?.vehicleTrail || [];
+  const signalStates = liveTelemetry?.signalStates || {};
+  const busy = isSimulating || isAnimating;
 
   return (
     <div className="space-y-6">
@@ -304,6 +326,17 @@ const RoadLayoutBuilder = ({
               preserveAspectRatio="xMidYMid meet"
               className="w-full h-full"
             >
+              <defs>
+                <radialGradient id="sirenGlowRed">
+                  <stop offset="0%" stopColor="#ef4444" stopOpacity="0.85" />
+                  <stop offset="100%" stopColor="#ef4444" stopOpacity="0" />
+                </radialGradient>
+                <radialGradient id="sirenGlowBlue">
+                  <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.85" />
+                  <stop offset="100%" stopColor="#3b82f6" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+
               {/* Roads */}
               {currentLayout.roads.map((road, idx) => {
                 const from = currentLayout.intersections.find((i) => i.id === road.from);
@@ -332,6 +365,7 @@ const RoadLayoutBuilder = ({
                       stroke={isRouteEdge ? '#1d4ed8' : '#475569'}
                       strokeWidth={isRouteEdge ? '28' : '22'}
                       strokeLinecap="round"
+                      style={{ transition: 'stroke 250ms ease, stroke-width 250ms ease' }}
                     />
                     {/* Road surface */}
                     <line
@@ -342,6 +376,7 @@ const RoadLayoutBuilder = ({
                       stroke={isRouteEdge ? '#2563eb' : '#64748b'}
                       strokeWidth={isRouteEdge ? '20' : '16'}
                       strokeLinecap="round"
+                      style={{ transition: 'stroke 250ms ease, stroke-width 250ms ease' }}
                     />
                     {/* Centered lane divider */}
                     <line
@@ -386,6 +421,7 @@ const RoadLayoutBuilder = ({
                         rx={6}
                         fill={isRouteEdge ? '#0052FF' : '#334155'}
                         opacity={0.92}
+                        style={{ transition: 'fill 250ms ease' }}
                       />
                       <text
                         x={0}
@@ -402,7 +438,7 @@ const RoadLayoutBuilder = ({
                 );
               })}
 
-              {/* Traffic Signals - shown cleanly at intersections */}
+              {/* Traffic Signals with smooth color & glow transitions */}
               {currentLayout.intersections.map((inter) => {
                 const signals = signalStates[inter.id] || {
                   north: 'red',
@@ -412,135 +448,31 @@ const RoadLayoutBuilder = ({
                 };
                 return (
                   <g key={`signal-${inter.id}`}>
-                    {/* North signal */}
-                    <g transform={`translate(${inter.x - 42}, ${inter.y - 62})`}>
-                      <rect
-                        x={0}
-                        y={0}
-                        width={14}
-                        height={34}
-                        rx={4}
-                        fill="#1f2937"
-                        stroke="#374151"
-                        strokeWidth={2}
-                      />
-                      <circle
-                        cx={7}
-                        cy={7}
-                        r={4.2}
-                        fill={signals.north === 'red' ? '#ef4444' : '#7f1d1d'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={17}
-                        r={4.2}
-                        fill={signals.north === 'yellow' ? '#fbbf24' : '#78350f'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={27}
-                        r={4.2}
-                        fill={signals.north === 'green' ? '#22c55e' : '#14532d'}
-                      />
-                    </g>
-                    {/* South signal */}
-                    <g transform={`translate(${inter.x + 28}, ${inter.y + 28})`}>
-                      <rect
-                        x={0}
-                        y={0}
-                        width={14}
-                        height={34}
-                        rx={4}
-                        fill="#1f2937"
-                        stroke="#374151"
-                        strokeWidth={2}
-                      />
-                      <circle
-                        cx={7}
-                        cy={7}
-                        r={4.2}
-                        fill={signals.south === 'red' ? '#ef4444' : '#7f1d1d'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={17}
-                        r={4.2}
-                        fill={signals.south === 'yellow' ? '#fbbf24' : '#78350f'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={27}
-                        r={4.2}
-                        fill={signals.south === 'green' ? '#22c55e' : '#14532d'}
-                      />
-                    </g>
-                    {/* East signal */}
-                    <g transform={`translate(${inter.x + 28}, ${inter.y - 44})`}>
-                      <rect
-                        x={0}
-                        y={0}
-                        width={14}
-                        height={34}
-                        rx={4}
-                        fill="#1f2937"
-                        stroke="#374151"
-                        strokeWidth={2}
-                      />
-                      <circle
-                        cx={7}
-                        cy={7}
-                        r={4.2}
-                        fill={signals.east === 'red' ? '#ef4444' : '#7f1d1d'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={17}
-                        r={4.2}
-                        fill={signals.east === 'yellow' ? '#fbbf24' : '#78350f'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={27}
-                        r={4.2}
-                        fill={signals.east === 'green' ? '#22c55e' : '#14532d'}
-                      />
-                    </g>
-                    {/* West signal */}
-                    <g transform={`translate(${inter.x - 42}, ${inter.y + 10})`}>
-                      <rect
-                        x={0}
-                        y={0}
-                        width={14}
-                        height={34}
-                        rx={4}
-                        fill="#1f2937"
-                        stroke="#374151"
-                        strokeWidth={2}
-                      />
-                      <circle
-                        cx={7}
-                        cy={7}
-                        r={4.2}
-                        fill={signals.west === 'red' ? '#ef4444' : '#7f1d1d'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={17}
-                        r={4.2}
-                        fill={signals.west === 'yellow' ? '#fbbf24' : '#78350f'}
-                      />
-                      <circle
-                        cx={7}
-                        cy={27}
-                        r={4.2}
-                        fill={signals.west === 'green' ? '#22c55e' : '#14532d'}
-                      />
-                    </g>
+                    <TrafficSignalHead
+                      x={inter.x - 42}
+                      y={inter.y - 62}
+                      color={signals.north}
+                    />
+                    <TrafficSignalHead
+                      x={inter.x + 28}
+                      y={inter.y + 28}
+                      color={signals.south}
+                    />
+                    <TrafficSignalHead
+                      x={inter.x + 28}
+                      y={inter.y - 44}
+                      color={signals.east}
+                    />
+                    <TrafficSignalHead
+                      x={inter.x - 42}
+                      y={inter.y + 10}
+                      color={signals.west}
+                    />
                   </g>
                 );
               })}
 
-              {/* Vehicle Trail */}
+              {/* Smooth Vehicle Trail */}
               {vehicleTrail.length > 1 && (
                 <polyline
                   points={vehicleTrail.map((p) => `${p.x},${p.y}`).join(' ')}
@@ -549,7 +481,7 @@ const RoadLayoutBuilder = ({
                   strokeWidth={6}
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  opacity={0.7}
+                  opacity={0.65}
                 />
               )}
 
@@ -558,6 +490,20 @@ const RoadLayoutBuilder = ({
                 const isStart = inter.id === startPoint;
                 const isEnd = inter.id === endPoint;
                 const isOnRoute = routeNodeSet.has(inter.id);
+                const sig = signalStates[inter.id];
+                const isPreemptedGreen =
+                  sig &&
+                  (sig.north === 'green' ||
+                    sig.south === 'green' ||
+                    sig.east === 'green' ||
+                    sig.west === 'green');
+                const isPreemptedYellow =
+                  !isPreemptedGreen &&
+                  sig &&
+                  (sig.north === 'yellow' ||
+                    sig.south === 'yellow' ||
+                    sig.east === 'yellow' ||
+                    sig.west === 'yellow');
                 const fill = isStart
                   ? '#16a34a'
                   : isEnd
@@ -568,15 +514,25 @@ const RoadLayoutBuilder = ({
 
                 return (
                   <g key={inter.id}>
-                    {(isStart || isEnd) && (
+                    {(isStart || isEnd || isPreemptedGreen || isPreemptedYellow) && (
                       <circle
                         cx={inter.x}
                         cy={inter.y}
-                        r={33}
+                        r={isPreemptedGreen || isPreemptedYellow ? 37 : 33}
                         fill="none"
-                        stroke={fill}
-                        strokeWidth="3"
-                        opacity="0.4"
+                        stroke={
+                          isPreemptedGreen
+                            ? '#22c55e'
+                            : isPreemptedYellow
+                            ? '#fbbf24'
+                            : fill
+                        }
+                        strokeWidth={isPreemptedGreen || isPreemptedYellow ? '4' : '3'}
+                        opacity={isPreemptedGreen || isPreemptedYellow ? '0.75' : '0.4'}
+                        style={{
+                          transition:
+                            'stroke 260ms ease-in-out, opacity 260ms ease-in-out, r 260ms ease-in-out',
+                        }}
                       />
                     )}
                     <circle
@@ -586,6 +542,7 @@ const RoadLayoutBuilder = ({
                       fill={fill}
                       stroke="white"
                       strokeWidth="4"
+                      style={{ transition: 'fill 250ms ease' }}
                     />
                     <text
                       x={inter.x}
@@ -601,14 +558,28 @@ const RoadLayoutBuilder = ({
                 );
               })}
 
-              {/* Emergency Vehicle */}
+              {/* Emergency Vehicle with smooth siren glows */}
               {vehiclePosition && (
                 <g
                   transform={`translate(${vehiclePosition.x}, ${vehiclePosition.y}) rotate(${
                     vehiclePosition.rotation || 0
                   })`}
-                  style={{ transition: 'transform 0.09s linear' }}
                 >
+                  <circle
+                    cx={-6}
+                    cy={-16}
+                    r={32}
+                    fill="url(#sirenGlowRed)"
+                    className="animate-ping"
+                  />
+                  <circle
+                    cx={6}
+                    cy={-16}
+                    r={32}
+                    fill="url(#sirenGlowBlue)"
+                    className="animate-ping"
+                    style={{ animationDelay: '0.35s' }}
+                  />
                   <rect
                     x={-28}
                     y={-16}
@@ -620,8 +591,25 @@ const RoadLayoutBuilder = ({
                     strokeWidth={3}
                   />
                   <rect x={8} y={-11} width={14} height={22} rx={3} fill="#bae6fd" />
-                  <circle cx={-6} cy={-16} r={5} fill="#ef4444" stroke="white" strokeWidth={1.5} />
-                  <circle cx={6} cy={-16} r={5} fill="#3b82f6" stroke="white" strokeWidth={1.5} />
+                  <circle
+                    cx={-6}
+                    cy={-16}
+                    r={5}
+                    fill="#ef4444"
+                    stroke="white"
+                    strokeWidth={1.5}
+                    className="animate-pulse"
+                  />
+                  <circle
+                    cx={6}
+                    cy={-16}
+                    r={5}
+                    fill="#3b82f6"
+                    stroke="white"
+                    strokeWidth={1.5}
+                    className="animate-pulse"
+                    style={{ animationDelay: '0.2s' }}
+                  />
                   <text
                     x={-8}
                     y={6}
@@ -636,6 +624,42 @@ const RoadLayoutBuilder = ({
               )}
             </svg>
           </div>
+
+          {/* Live Telemetry HUD Strip (synchronized during animation) */}
+          {liveTelemetry && (
+            <div className="mt-3 p-2.5 rounded-lg bg-[#0F172A] text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-3">
+                <span className="font-mono text-blue-300">
+                  t={liveTelemetry.elapsedTime}s
+                </span>
+                <span className="font-mono text-slate-300">
+                  {liveTelemetry.distanceCovered}m
+                </span>
+                <span className="font-mono text-emerald-300">
+                  {liveTelemetry.currentSpeed.toFixed(1)} m/s
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {liveTelemetry.activePreemption ? (
+                  <span
+                    className={`px-2 py-0.5 rounded-full font-semibold ${
+                      liveTelemetry.activePreemption.phase === 'green'
+                        ? 'bg-green-500/20 text-green-300 border border-green-500/40'
+                        : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    }`}
+                  >
+                    {liveTelemetry.activePreemption.intersectionId}{' '}
+                    {liveTelemetry.activePreemption.phase.toUpperCase()}
+                  </span>
+                ) : (
+                  <span className="text-slate-400">Cruising</span>
+                )}
+                <span className="text-slate-300">
+                  Preemptions: {liveTelemetry.completedPreemptions}
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Active Route Summary */}
           <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs">
@@ -675,7 +699,7 @@ const RoadLayoutBuilder = ({
             </label>
             <select
               value={startPoint}
-              onChange={(e) => setStartPoint(e.target.value)}
+              onChange={(e) => handleParamChange(() => setStartPoint(e.target.value))}
               className="input-field"
             >
               {currentLayout.intersections.map((inter) => (
@@ -691,7 +715,7 @@ const RoadLayoutBuilder = ({
             </label>
             <select
               value={endPoint}
-              onChange={(e) => setEndPoint(e.target.value)}
+              onChange={(e) => handleParamChange(() => setEndPoint(e.target.value))}
               className="input-field"
             >
               {currentLayout.intersections.map((inter) => (
@@ -714,7 +738,9 @@ const RoadLayoutBuilder = ({
               <select
                 value={weather}
                 onChange={(e) =>
-                  setWeather(e.target.value as SimulationConditions['weather'])
+                  handleParamChange(() =>
+                    setWeather(e.target.value as SimulationConditions['weather'])
+                  )
                 }
                 className="input-field text-sm bg-white"
               >
@@ -731,7 +757,9 @@ const RoadLayoutBuilder = ({
               <select
                 value={traffic}
                 onChange={(e) =>
-                  setTraffic(e.target.value as SimulationConditions['traffic'])
+                  handleParamChange(() =>
+                    setTraffic(e.target.value as SimulationConditions['traffic'])
+                  )
                 }
                 className="input-field text-sm bg-white"
               >
@@ -748,7 +776,9 @@ const RoadLayoutBuilder = ({
               <select
                 value={criticality}
                 onChange={(e) =>
-                  setCriticality(e.target.value as SimulationConditions['criticality'])
+                  handleParamChange(() =>
+                    setCriticality(e.target.value as SimulationConditions['criticality'])
+                  )
                 }
                 className="input-field text-sm bg-white"
               >
@@ -763,10 +793,10 @@ const RoadLayoutBuilder = ({
         {/* Run Simulation */}
         <button
           onClick={handleRun}
-          disabled={isSimulating || !routePreview.reachable}
+          disabled={!routePreview.reachable}
           className="btn-primary w-full disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          {isSimulating ? '⏳ Simulating...' : `🚀 Run on ${currentLayout.name}`}
+          {busy ? '🔄 Running Simulation (Click to Restart)' : `🚀 Run on ${currentLayout.name}`}
         </button>
       </div>
     </div>
