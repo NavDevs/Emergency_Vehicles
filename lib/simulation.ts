@@ -1172,38 +1172,45 @@ export function simulateRoute(
  * Always produces accurate, deterministic, route-consistent data.
  */
 export function buildDetailedReport(baseResult: any): DetailedReport {
-  const layout = findLayoutByKeyOrName(baseResult?.layoutKey || baseResult?.layoutName);
+  const safe = baseResult && typeof baseResult === 'object' ? baseResult : {};
+  const layout = findLayoutByKeyOrName(safe.layoutKey || safe.layoutName);
   const defaultStart = layout.intersections[0]?.id || 'I1';
   const defaultEnd = layout.intersections[layout.intersections.length - 1]?.id || defaultStart;
 
   const startPoint =
-    typeof baseResult?.startPoint === 'string' && baseResult.startPoint.trim()
-      ? baseResult.startPoint.trim()
+    typeof safe.startPoint === 'string' && safe.startPoint.trim()
+      ? safe.startPoint.trim()
       : defaultStart;
   const endPoint =
-    typeof baseResult?.endPoint === 'string' && baseResult.endPoint.trim()
-      ? baseResult.endPoint.trim()
+    typeof safe.endPoint === 'string' && safe.endPoint.trim()
+      ? safe.endPoint.trim()
       : defaultEnd;
 
-  const weather = normalizeWeather(baseResult?.weather);
-  const traffic = normalizeTraffic(baseResult?.traffic);
-  const criticality = normalizeCriticality(baseResult?.criticality);
+  const weather = normalizeWeather(safe.weather);
+  const traffic = normalizeTraffic(safe.traffic);
+  const criticality = normalizeCriticality(safe.criticality);
 
   // Check if incoming payload already came from our accurate simulation engine
   const hasCompleteRoute =
-    Array.isArray(baseResult?.routePath) &&
-    Array.isArray(baseResult?.intersectionData) &&
-    Array.isArray(baseResult?.signalTimeline) &&
-    Array.isArray(baseResult?.decisionLog) &&
-    typeof baseResult?.totalDistance === 'number' &&
-    typeof baseResult?.timeSaved === 'number' &&
-    baseResult?.reachable !== undefined;
+    Array.isArray(safe.routePath) &&
+    Array.isArray(safe.intersectionData) &&
+    Array.isArray(safe.signalTimeline) &&
+    Array.isArray(safe.decisionLog) &&
+    typeof safe.totalDistance === 'number' &&
+    Number.isFinite(safe.totalDistance) &&
+    typeof safe.travelTime === 'number' &&
+    Number.isFinite(safe.travelTime) &&
+    typeof safe.originalTime === 'number' &&
+    Number.isFinite(safe.originalTime) &&
+    typeof safe.timeSaved === 'number' &&
+    Number.isFinite(safe.timeSaved) &&
+    safe.reachable !== undefined;
 
   const sim: SimulationResult = hasCompleteRoute
     ? {
-        ...(baseResult as SimulationResult),
-        layoutKey: baseResult.layoutKey || layout.key || 'grid',
-        layoutName: baseResult.layoutName || layout.name,
+        ...(safe as SimulationResult),
+        layoutKey: safe.layoutKey || layout.key || 'grid',
+        layoutName: safe.layoutName || layout.name,
         startPoint,
         endPoint,
         weather,
@@ -1217,19 +1224,23 @@ export function buildDetailedReport(baseResult: any): DetailedReport {
         { weather, traffic, criticality },
         {
           overrideConfidence:
-            typeof baseResult?.confidence === 'number' && baseResult.dataSource === 'ml-api'
-              ? baseResult.confidence
+            typeof safe.confidence === 'number' &&
+            Number.isFinite(safe.confidence) &&
+            safe.dataSource === 'ml-api'
+              ? safe.confidence
               : undefined,
-          dataSource: baseResult?.dataSource === 'ml-api' ? 'ml-api' : 'simulation',
+          dataSource: safe.dataSource === 'ml-api' ? 'ml-api' : 'simulation',
         }
       );
 
   return {
     ...sim,
     generatedAt:
-      typeof baseResult?.timestamp === 'number'
-        ? new Date(baseResult.timestamp).toISOString()
-        : baseResult?.generatedAt || new Date().toISOString(),
+      typeof safe.timestamp === 'number' && Number.isFinite(safe.timestamp)
+        ? new Date(safe.timestamp).toISOString()
+        : typeof safe.generatedAt === 'string'
+        ? safe.generatedAt
+        : new Date().toISOString(),
     metrics: {
       totalDistance: sim.totalDistance,
       averageSpeed: sim.averageSpeed,
@@ -1249,5 +1260,258 @@ export function buildDetailedReport(baseResult: any): DetailedReport {
       preemptionSuccessRate: sim.preemptions > 0 ? 100 : null,
       conditionFactors: sim.conditionFactors,
     },
+  };
+}
+
+// =====================================================================
+// DETERMINISTIC, FLICKER-FREE ANIMATION & LIVE TELEMETRY STATE MACHINE
+// =====================================================================
+
+export type SignalLightColor = 'red' | 'yellow' | 'green';
+export type CardinalDirection = 'north' | 'south' | 'east' | 'west';
+
+export interface SignalGroupState {
+  north: SignalLightColor;
+  south: SignalLightColor;
+  east: SignalLightColor;
+  west: SignalLightColor;
+}
+
+export interface LiveTelemetry {
+  progress: number;
+  elapsedTime: number;
+  distanceCovered: number;
+  currentSpeed: number;
+  completedPreemptions: number;
+  vehiclePosition: { x: number; y: number; rotation: number } | null;
+  vehicleTrail: { x: number; y: number }[];
+  signalStates: Record<string, SignalGroupState>;
+  activePreemption: {
+    intersectionId: string;
+    phase: SignalLightColor;
+    direction: CardinalDirection;
+  } | null;
+}
+
+export function normalizeAngleDeg(angle: number): number {
+  return ((angle % 360) + 360) % 360;
+}
+
+export function lerpAngleDeg(from: number, to: number, t: number): number {
+  const diff = ((((to - from) % 360) + 540) % 360) - 180;
+  return from + diff * t;
+}
+
+export function computeApproachDirection(
+  from: { x: number; y: number },
+  to: { x: number; y: number }
+): CardinalDirection {
+  const heading = normalizeAngleDeg(Math.atan2(to.y - from.y, to.x - from.x) * (180 / Math.PI));
+  if (heading >= 315 || heading < 45) return 'west';   // Moving East -> arriving from West
+  if (heading >= 45 && heading < 135) return 'north';  // Moving South -> arriving from North
+  if (heading >= 135 && heading < 225) return 'east';  // Moving West -> arriving from East
+  return 'south';                                      // Moving North -> arriving from South
+}
+
+export function computeAnimationDurationMs(sim: SimulationResult): number {
+  if (!sim.reachable || sim.roadSegmentsCount === 0 || sim.travelTime <= 0) {
+    return 0;
+  }
+  const speedRatio = BASE_SPEED_MPS / Math.max(MIN_SPEED_MPS, Number(sim.cruiseSpeed) || BASE_SPEED_MPS);
+  const raw = sim.roadSegmentsCount * 1650 * Math.min(1.6, Math.max(0.85, speedRatio));
+  return Math.round(Math.min(9500, Math.max(2800, raw)));
+}
+
+function makeAllRed(): SignalGroupState {
+  return { north: 'red', south: 'red', east: 'red', west: 'red' };
+}
+
+function makeDirectionSignal(direction: CardinalDirection, color: SignalLightColor): SignalGroupState {
+  return {
+    north: direction === 'north' ? color : 'red',
+    south: direction === 'south' ? color : 'red',
+    east: direction === 'east' ? color : 'red',
+    west: direction === 'west' ? color : 'red',
+  };
+}
+
+/**
+ * Pure, deterministic signal & vehicle telemetry evaluator for `progress01` in [0, 1].
+ * Guarantees strictly ordered phases with ZERO flicker:
+ *   - Origin node: GREEN (departure) -> YELLOW (recovery) -> RED
+ *   - Downstream nodes: RED -> YELLOW (preemption warning) -> GREEN (passage) -> YELLOW (recovery) -> RED
+ */
+export function buildLiveTelemetry(
+  sim: SimulationResult,
+  layout: RoadLayout,
+  progress01: number
+): LiveTelemetry {
+  const clamped = Math.max(0, Math.min(1, progress01));
+  const allSignals: Record<string, SignalGroupState> = {};
+  for (const inter of layout.intersections) {
+    allSignals[inter.id] = makeAllRed();
+  }
+
+  if (!sim.reachable || sim.routePath.length < 2 || sim.totalDistance <= 0) {
+    return {
+      progress: clamped,
+      elapsedTime: 0,
+      distanceCovered: 0,
+      currentSpeed: 0,
+      completedPreemptions: 0,
+      vehiclePosition: null,
+      vehicleTrail: [],
+      signalStates: allSignals,
+      activePreemption: null,
+    };
+  }
+
+  const nodeMap = new Map<string, Intersection>();
+  for (const inter of layout.intersections) {
+    nodeMap.set(inter.id, inter);
+  }
+
+  // Build cumulative distance milestones for each node on the route
+  const segCount = sim.routeSegments.length;
+  const nodeFracs: number[] = [0];
+  let cumDist = 0;
+  for (const seg of sim.routeSegments) {
+    cumDist += seg.distance;
+    nodeFracs.push(sim.totalDistance > 0 ? cumDist / sim.totalDistance : 1);
+  }
+
+  // Determine exact segment and local progress along that segment
+  let segIndex = segCount - 1;
+  for (let i = 0; i < segCount; i++) {
+    if (clamped <= nodeFracs[i + 1] || i === segCount - 1) {
+      segIndex = i;
+      break;
+    }
+  }
+
+  const segStartFrac = nodeFracs[segIndex];
+  const segEndFrac = nodeFracs[segIndex + 1];
+  const segSpan = Math.max(1e-6, segEndFrac - segStartFrac);
+  const localT = Math.max(0, Math.min(1, (clamped - segStartFrac) / segSpan));
+  const fromNode = nodeMap.get(sim.routeSegments[segIndex].from)!;
+  const toNode = nodeMap.get(sim.routeSegments[segIndex].to)!;
+
+  // Smooth position interpolation along current segment
+  const x = fromNode.x + (toNode.x - fromNode.x) * localT;
+  const y = fromNode.y + (toNode.y - fromNode.y) * localT;
+
+  // Smooth heading interpolation around corners (avoids sudden snapping)
+  const currHeading = Math.atan2(toNode.y - fromNode.y, toNode.x - fromNode.x) * (180 / Math.PI);
+  let rotation = currHeading;
+  const turnBlendWindow = 0.16;
+  if (segIndex > 0 && localT < turnBlendWindow) {
+    const prevFrom = nodeMap.get(sim.routeSegments[segIndex - 1].from)!;
+    const prevHeading = Math.atan2(fromNode.y - prevFrom.y, fromNode.x - prevFrom.x) * (180 / Math.PI);
+    rotation = lerpAngleDeg(prevHeading, currHeading, 0.5 + (localT / turnBlendWindow) * 0.5);
+  } else if (segIndex < segCount - 1 && localT > 1 - turnBlendWindow) {
+    const nextTo = nodeMap.get(sim.routeSegments[segIndex + 1].to)!;
+    const nextHeading = Math.atan2(nextTo.y - toNode.y, nextTo.x - toNode.x) * (180 / Math.PI);
+    rotation = lerpAngleDeg(currHeading, nextHeading, ((localT - (1 - turnBlendWindow)) / turnBlendWindow) * 0.5);
+  }
+
+  // Smooth trail covering recent travelled path (up to 45% of route)
+  const trailPoints: { x: number; y: number }[] = [];
+  const trailStartFrac = Math.max(0, clamped - 0.35);
+  const trailSteps = 24;
+  for (let s = 0; s <= trailSteps; s++) {
+    const f = trailStartFrac + ((clamped - trailStartFrac) * s) / trailSteps;
+    let si = segCount - 1;
+    for (let i = 0; i < segCount; i++) {
+      if (f <= nodeFracs[i + 1] || i === segCount - 1) {
+        si = i;
+        break;
+      }
+    }
+    const sf = nodeFracs[si];
+    const ef = nodeFracs[si + 1];
+    const lt = Math.max(0, Math.min(1, (f - sf) / Math.max(1e-6, ef - sf)));
+    const a = nodeMap.get(sim.routeSegments[si].from)!;
+    const b = nodeMap.get(sim.routeSegments[si].to)!;
+    trailPoints.push({ x: a.x + (b.x - a.x) * lt, y: a.y + (b.y - a.y) * lt });
+  }
+
+  // Deterministic flicker-free signal phase windows (scaled by average segment fraction)
+  const avgSegFrac = 1 / Math.max(1, segCount);
+  const yellowLead = Math.min(0.45 * avgSegFrac, 0.22);
+  const greenLead = Math.min(0.24 * avgSegFrac, 0.12);
+  const greenHold = Math.min(0.22 * avgSegFrac, 0.11);
+  const yellowTail = Math.min(0.36 * avgSegFrac, 0.18);
+
+  let activePreemption: LiveTelemetry['activePreemption'] = null;
+  let completedPreemptions = 0;
+
+  for (let i = 0; i < sim.routePath.length; i++) {
+    const nodeId = sim.routePath[i];
+    const arrivalFrac = nodeFracs[i];
+    const delta = clamped - arrivalFrac; // negative before arrival, positive after passage
+
+    if (i === 0) {
+      // Origin departure signal: GREEN while departing -> YELLOW -> RED
+      const depDir = computeApproachDirection(
+        nodeMap.get(sim.routeSegments[0].from)!,
+        nodeMap.get(sim.routeSegments[0].to)!
+      );
+      if (delta >= 0 && delta < greenHold) {
+        allSignals[nodeId] = makeDirectionSignal(depDir, 'green');
+      } else if (delta >= greenHold && delta < yellowTail) {
+        allSignals[nodeId] = makeDirectionSignal(depDir, 'yellow');
+      }
+      continue;
+    }
+
+    // Downstream approached signal
+    const approachDir = computeApproachDirection(
+      nodeMap.get(sim.routeSegments[i - 1].from)!,
+      nodeMap.get(sim.routeSegments[i - 1].to)!
+    );
+
+    if (delta >= -yellowLead) {
+      completedPreemptions++;
+    }
+
+    let phase: SignalLightColor = 'red';
+    if (delta >= -yellowLead && delta < -greenLead) {
+      phase = 'yellow';
+    } else if (delta >= -greenLead && delta <= greenHold) {
+      phase = 'green';
+    } else if (delta > greenHold && delta <= yellowTail) {
+      phase = 'yellow';
+    }
+
+    allSignals[nodeId] = makeDirectionSignal(approachDir, phase);
+    if (phase !== 'red') {
+      // Prefer whichever active signal is closest to current vehicle position
+      if (
+        !activePreemption ||
+        Math.abs(delta) < Math.abs(clamped - nodeFracs[sim.routePath.indexOf(activePreemption.intersectionId)])
+      ) {
+        activePreemption = { intersectionId: nodeId, phase, direction: approachDir };
+      }
+    }
+  }
+
+  // Smooth interpolated speed from speed profile
+  const speedSeries = sim.timeSeriesData.length > 0 ? sim.timeSeriesData : [Number(sim.cruiseSpeed) || 0];
+  const speedPos = clamped * Math.max(0, speedSeries.length - 1);
+  const sLow = Math.floor(speedPos);
+  const sHigh = Math.min(speedSeries.length - 1, Math.ceil(speedPos));
+  const sBlend = speedPos - sLow;
+  const currentSpeed = Math.round((speedSeries[sLow] * (1 - sBlend) + speedSeries[sHigh] * sBlend) * 10) / 10;
+
+  return {
+    progress: clamped,
+    elapsedTime: Math.round(clamped * sim.travelTime),
+    distanceCovered: Math.round(clamped * sim.totalDistance),
+    currentSpeed,
+    completedPreemptions: Math.min(sim.preemptions, completedPreemptions),
+    vehiclePosition: { x, y, rotation },
+    vehicleTrail: trailPoints,
+    signalStates: allSignals,
+    activePreemption,
   };
 }

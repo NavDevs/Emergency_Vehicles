@@ -25,7 +25,12 @@ import {
   X
 } from 'lucide-react'
 import Logo from '@/components/Logo'
-import { PRE_INSTALLED_LAYOUTS, simulateRoute } from '@/lib/simulation'
+import {
+  PRE_INSTALLED_LAYOUTS,
+  simulateRoute,
+  buildDetailedReport,
+  type SimulationResult as EngineSimulationResult,
+} from '@/lib/simulation'
 
 // Line Chart Component
 function LineChart({ data, color, labels }: { data: number[], color: string, labels?: string[] }) {
@@ -117,43 +122,32 @@ function BarChart({ data, colors }: { data: { label: string, value: number, colo
 // Simulation History Storage
 const STORAGE_KEY = 'ev_priority_simulations'
 
-interface SimulationResult {
+type SimulationResult = EngineSimulationResult & {
   id: string
   timestamp: number
-  layoutName: string
-  startPoint?: string
-  endPoint?: string
-  travelTime: number
-  originalTime: number
-  improvement: number
-  intersectionsCount: number
-  preemptions: number
-  confidence: number
-  weather: string
-  traffic: string
-  criticality: string
-  totalDistance?: number
-  averageSpeed?: string
-  maxSpeed?: string
-  minSpeed?: string
-  fuelSaved?: number
-  co2Reduced?: number
-  stopsAvoided?: number
-  traditionalStops?: number
-  mlStops?: number
-  signalDelaySaved?: number
-  trafficDelayReduced?: number
-  conditionFactors?: {
-    weatherSpeedFactor: number
-    trafficDensity: number
-    priorityWeight: number
-  }
 }
 
 function getStoredSimulations(): SimulationResult[] {
   if (typeof window === 'undefined') return []
   const stored = localStorage.getItem(STORAGE_KEY)
-  return stored ? JSON.parse(stored) : []
+  if (!stored) return []
+  try {
+    const parsed = JSON.parse(stored)
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((raw, idx) => {
+      const normalized = buildDetailedReport(raw)
+      return {
+        ...normalized,
+        id: typeof raw?.id === 'string' ? raw.id : `sim_${raw?.timestamp || Date.now()}_${idx}`,
+        timestamp:
+          typeof raw?.timestamp === 'number' && Number.isFinite(raw.timestamp)
+            ? raw.timestamp
+            : Date.now(),
+      }
+    })
+  } catch {
+    return []
+  }
 }
 
 function saveSimulation(result: SimulationResult) {
@@ -170,13 +164,14 @@ function clearAllSimulations() {
 
 function buildReportUrl(sim: SimulationResult): string {
   const params = new URLSearchParams({
-    layout: sim.layoutName || 'Grid Network (Original)',
+    layoutKey: sim.layoutKey || 'grid',
     start: sim.startPoint || 'I1',
     end: sim.endPoint || 'I4',
     weather: sim.weather || 'clear',
     traffic: sim.traffic || 'moderate',
     criticality: sim.criticality || 'normal',
     confidence: String(sim.confidence ?? 98),
+    dataSource: sim.dataSource || 'simulation',
   })
   if (sim.timestamp) params.set('timestamp', String(sim.timestamp))
   return `/report?${params.toString()}`
@@ -267,7 +262,7 @@ function HistoryCard({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Distance:</span>
-                  <span>{simulation.totalDistance || 800}m</span>
+                  <span>{simulation.totalDistance}m</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Intersections:</span>
@@ -305,15 +300,15 @@ function HistoryCard({
               <div className="space-y-1 text-xs">
                 <div className="flex justify-between">
                   <span className="text-gray-500">Average:</span>
-                  <span>{simulation.averageSpeed || '12.3'} m/s</span>
+                  <span>{simulation.averageSpeed} m/s</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Max:</span>
-                  <span>{simulation.maxSpeed || '20.0'} m/s</span>
+                  <span>{simulation.maxSpeed} m/s</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Min:</span>
-                  <span>{simulation.minSpeed || '5.0'} m/s</span>
+                  <span>{simulation.minSpeed} m/s</span>
                 </div>
               </div>
             </div>
@@ -324,15 +319,15 @@ function HistoryCard({
               <div className="space-y-1 text-xs">
                 <div className="flex justify-between">
                   <span className="text-gray-500">Fuel Saved:</span>
-                  <span className="text-green-600">{simulation.fuelSaved || 9.2}L</span>
+                  <span className="text-green-600">{simulation.fuelSaved}L</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">CO₂ Reduced:</span>
-                  <span className="text-green-600">{simulation.co2Reduced || 20.7}kg</span>
+                  <span className="text-green-600">{simulation.co2Reduced}kg</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Stops Avoided:</span>
-                  <span className="text-green-600">{simulation.stopsAvoided || 3}</span>
+                  <span className="text-green-600">{simulation.stopsAvoided}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Preemptions:</span>
@@ -603,7 +598,7 @@ export default function ResultsPage() {
             <div className="text-[#64748B] text-sm mt-1">ML Confidence</div>
           </div>
           <div className="card text-center">
-            <div className="text-3xl font-bold gradient-text">{currentSim.stopsAvoided || Math.ceil((currentSim.intersectionsCount || 4) * 0.5)}</div>
+            <div className="text-3xl font-bold gradient-text">{currentSim.stopsAvoided}</div>
             <div className="text-[#64748B] text-sm mt-1">Stops Avoided</div>
           </div>
         </div>
@@ -772,11 +767,11 @@ export default function ResultsPage() {
             
             <div className="grid grid-cols-2 gap-4">
               <div className="text-center p-4 bg-green-50 rounded-xl">
-                <div className="text-2xl font-bold text-green-600">{currentSim.fuelSaved || 9.2}L</div>
+                <div className="text-2xl font-bold text-green-600">{currentSim.fuelSaved}L</div>
                 <div className="text-sm text-gray-600">Fuel Saved</div>
               </div>
               <div className="text-center p-4 bg-green-50 rounded-xl">
-                <div className="text-2xl font-bold text-green-600">{currentSim.co2Reduced || 20.7}kg</div>
+                <div className="text-2xl font-bold text-green-600">{currentSim.co2Reduced}kg</div>
                 <div className="text-sm text-gray-600">CO₂ Reduced</div>
               </div>
             </div>
@@ -817,7 +812,7 @@ export default function ResultsPage() {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Total Distance</span>
-                  <span className="font-medium">{currentSim.totalDistance || 800}m</span>
+                  <span className="font-medium">{currentSim.totalDistance}m</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Intersections</span>
@@ -831,15 +826,15 @@ export default function ResultsPage() {
               <div className="space-y-2 text-sm">
                 <div className="flex justify-between">
                   <span className="text-gray-500">Average Speed</span>
-                  <span className="font-medium">{currentSim.averageSpeed || '12.3'} m/s</span>
+                  <span className="font-medium">{currentSim.averageSpeed} m/s</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Max Speed</span>
-                  <span className="font-medium">{currentSim.maxSpeed || '20.0'} m/s</span>
+                  <span className="font-medium">{currentSim.maxSpeed} m/s</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Min Speed</span>
-                  <span className="font-medium">{currentSim.minSpeed || '5.0'} m/s</span>
+                  <span className="font-medium">{currentSim.minSpeed} m/s</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-gray-500">Preemptions</span>
@@ -894,9 +889,9 @@ export default function ResultsPage() {
               </thead>
               <tbody>
                 <tr className="border-b border-[#E2E8F0]">
-                  <td className="py-4 text-[#0F172A]">Fixed-Time (FTCM)</td>
-                  <td className="py-4 text-[#0F172A]">180s</td>
-                  <td className="py-4 text-[#0F172A]">~3</td>
+                  <td className="py-4 text-[#0F172A]">Fixed-Time (Baseline)</td>
+                  <td className="py-4 text-[#0F172A]">{currentSim.originalTime}s</td>
+                  <td className="py-4 text-[#0F172A]">{currentSim.traditionalStops}</td>
                   <td className="py-4 text-red-500">Baseline</td>
                   <td className="py-4 text-[#64748B]">No</td>
                 </tr>

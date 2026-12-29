@@ -532,7 +532,8 @@ function ReportPageContent() {
             </div>
             <div className="text-sm text-gray-500">Preemptions</div>
             <div className="text-[11px] text-gray-400 mt-1">
-              {report.intersectionsCount} route nodes
+              {report.intersectionsCount} route{' '}
+              {report.intersectionsCount === 1 ? 'node' : 'nodes'}
             </div>
           </div>
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 text-center">
